@@ -28,7 +28,7 @@ export interface LeadRecord {
   adding?: boolean
 }
 
-export async function createGHLContact(lead: LeadRecord): Promise<{ id: string } | null> {
+export async function createGHLContact(lead: any): Promise<{ id: string }> {
   if (!lead.email || !lead.email.includes('@')) {
     // Generate placeholder email from website domain
     if (lead.website) {
@@ -67,9 +67,9 @@ export async function createGHLContact(lead: LeadRecord): Promise<{ id: string }
   })
 
   if (!res.ok) {
-    const err = await res.text()
-    console.error('GHL create failed:', err)
-    return null
+    const text = await res.text()
+    console.error('GHL create failed:', text.substring(0, 200))
+    return { id: '' }
   }
 
   const data = await res.json()

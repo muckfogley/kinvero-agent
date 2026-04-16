@@ -1,103 +1,19 @@
 'use client'
 
 import { useState, useCallback } from 'react'
-import { INDUSTRIES, scoreLead, scoreLabel } from './lib/industries'
-import type { LeadRecord } from './lib/ghl'
+import { INDUSTRIES } from './lib/industries'
+import type { SearchResult } from './lib/search'
 
-const BRAVE_KEY = process.env.NEXT_PUBLIC_BRAVE_API_KEY || 'BSAedMP9RsD2zGozNA_9u28H_bvsdQCyNYBoS2JHGmk'
-
-async function searchLeads(industry: string, city: string, state: string, radius: number): Promise<LeadRecord[]> {
-  const ind = INDUSTRIES.find(i => i.value === industry)
-  if (!ind) return []
-
-  const queries = [
-    `${ind.keywords[0]} ${city} ${state}`,
-    `${ind.keywords[0]} near ${city}, ${state}`,
-  ]
-
-  const leads: LeadRecord[] = []
-  const seen = new Set<string>()
-
-  for (const query of queries) {
-    if (leads.length >= 15) break
-    try {
-      const res = await fetch(
-        `https://api.search.brave.com/res/v1/web/search?q=${encodeURIComponent(query)}&count=10`,
-        { headers: { 'Accept': 'application/json', 'X-Subscription-Token': BRAVE_KEY } }
-      )
-      if (!res.ok) continue
-      const data = await res.json()
-      const results: any[] = data.results || []
-
-      for (const r of results) {
-        const url: string = r.url || ''
-        const title: string = r.title || ''
-        const desc: string = r.description || ''
-
-        // Skip non-business results
-        if (!url || url.includes('yelp.com') || url.includes('tripadvisor.com') ||
-            url.includes('zola.com') || url.includes('weddingwire.com') ||
-            url.includes('theknot.com') || url.includes('google.com/maps') ||
-            url.includes('facebook.com') || url.includes('instagram.com') ||
-            url.includes('pinterest.com') || url.includes('linkedin.com') ||
-            url.includes('youtube.com') || url.includes('reddit.com') ||
-            url.includes('github.com') || url.includes('amazon.com') ||
-            url.includes('youtube.com') || url.includes('policies') ||
-            url.includes('support.')) continue
-
-        // Extract business name from title
-        let name = title.replace(/\s*[-|–].*$/, '').replace(/\s*\|.*$/, '').trim()
-        if (!name || name.length < 3) continue
-        if (seen.has(name.toLowerCase())) continue
-        seen.add(name.toLowerCase())
-
-        // Extract phone from description
-        const phoneMatch = desc.match(/\+?1?\s*\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}/)
-        const phone = phoneMatch ? phoneMatch[0] : ''
-
-        // Extract address
-        const addrMatch = desc.match(/\d+\s+[\w\s]+(?:Street|St|Avenue|Ave|Road|Rd|Boulevard|Blvd|Drive|Dr|Lane|Ln|Court|Ct)[,.]?\s*[\w\s]+,?\s*[A-Z]{2}\s*\d{5}/i)
-        const address = addrMatch ? addrMatch[0] : ''
-
-        // Try to find website
-        const website = url.startsWith('http') ? url : ''
-
-        const score = scoreLead(name, website, phone, address)
-        const label = scoreLabel(score)
-
-        leads.push({
-          name,
-          email: '',
-          phone,
-          website,
-          address,
-          score,
-          scoreLabel: label,
-        })
-
-        if (leads.length >= 15) break
-      }
-    } catch (e) {
-      console.error('Search error:', e)
-    }
-  }
-
-  return leads
-}
-
-async function addToGHL(lead: LeadRecord): Promise<string | null> {
-  try {
-    const res = await fetch('/api/ghl/add', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(lead),
-    })
-    if (!res.ok) return null
-    const data = await res.json()
-    return data.id || null
-  } catch {
-    return null
-  }
+function scoreLead(result: Partial<SearchResult>): { score: number; label: 'hot' | 'warm' | 'cold' } {
+  let score = 50
+  if (!result.website) score -= 30
+  else score += 10
+  if (!result.phone) score += 5
+  if (!result.address) score -= 10
+  score = Math.max(0, Math.min(100, score))
+  if (score >= 60) return { score, label: 'hot' }
+  if (score >= 35) return { score, label: 'warm' }
+  return { score, label: 'cold' }
 }
 
 export default function Home() {
@@ -105,66 +21,96 @@ export default function Home() {
   const [city, setCity] = useState('')
   const [state, setState] = useState('')
   const [radius, setRadius] = useState(25)
-  const [results, setResults] = useState<LeadRecord[]>([])
+  const [results, setResults] = useState<SearchResult[]>([])
+  const [ghlIds, setGhlIds] = useState<Record<number, string>>({})
+  const [addedSet, setAddedSet] = useState<Set<number>>(new Set())
   const [loading, setLoading] = useState(false)
   const [searched, setSearched] = useState(false)
   const [addingAll, setAddingAll] = useState(false)
+  const [scores, setScores] = useState<Record<number, { score: number; label: string }>>({})
 
   const handleSearch = useCallback(async () => {
     if (!city.trim() || !state.trim()) return
     setLoading(true)
     setResults([])
     setSearched(true)
+    setScores({})
+    setGhlIds({})
+    setAddedSet(new Set())
 
-    const leads = await searchLeads(industry, city.trim(), state.trim().toUpperCase(), radius)
-    setResults(leads)
+    const ind = INDUSTRIES.find(i => i.value === industry)
+    const query = `${ind?.keywords[0] || industry} ${city.trim()} ${state.trim().toUpperCase()}`
+
+    const res = await fetch('/api/search', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ query }),
+    })
+    const json = await res.json()
+    const raw: SearchResult[] = json.leads || []
+
+    const scored: Record<number, { score: number; label: string }> = {}
+    const deduped = raw.filter((r, i, arr) => arr.findIndex(x => x.name === r.name) === i).slice(0, 15)
+    deduped.forEach((r, i) => {
+      const s = scoreLead(r)
+      scored[i] = { score: s.score, label: s.label }
+    })
+
+    setScores(scored)
+    setResults(deduped)
     setLoading(false)
-  }, [industry, city, state, radius])
+  }, [industry, city, state])
 
   const handleAdd = useCallback(async (idx: number) => {
     const lead = results[idx]
-    if (!lead || lead.added || lead.ghlId) return
-    setResults(prev => prev.map((l, i) => i === idx ? { ...l, adding: true } : l))
-    const id = await addToGHL(lead)
-    setResults(prev => prev.map((l, i) =>
-      i === idx ? { ...l, ghlId: id || undefined, added: !!id, adding: false } : l
-    ))
-  }, [results])
+    if (!lead || addedSet.has(idx) || ghlIds[idx]) return
+
+    try {
+      const res = await fetch('/api/ghl/add', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name: lead.name, phone: lead.phone, website: lead.website, address: lead.address }),
+      })
+      const data = await res.json()
+      if (data.id) {
+        setGhlIds(prev => ({ ...prev, [idx]: data.id }))
+        setAddedSet(prev => new Set([...prev, idx]))
+      }
+    } catch (e) {
+      console.error(e)
+    }
+  }, [results, addedSet, ghlIds])
 
   const handleAddAllHot = useCallback(async () => {
-    const hotLeads = results.filter(l => l.scoreLabel === 'hot' && !l.added && !l.ghlId)
-    if (hotLeads.length === 0) return
     setAddingAll(true)
-    const newResults = [...results]
-    for (let i = 0; i < newResults.length; i++) {
-      if (newResults[i].scoreLabel === 'hot' && !newResults[i].added && !newResults[i].ghlId) {
-        newResults[i] = { ...newResults[i], adding: true }
-        setResults([...newResults])
-        const id = await addToGHL(newResults[i])
-        newResults[i] = { ...newResults[i], ghlId: id || undefined, added: !!id, adding: false }
-        setResults([...newResults])
-        await new Promise(r => setTimeout(r, 500))
+    for (let i = 0; i < results.length; i++) {
+      const sc = scores[i]
+      if (sc?.label === 'hot' && !addedSet.has(i) && !ghlIds[i]) {
+        await handleAdd(i)
+        await new Promise(r => setTimeout(r, 600))
       }
     }
     setAddingAll(false)
-  }, [results])
+  }, [results, scores, addedSet, ghlIds, handleAdd])
 
   const handleReset = useCallback(() => {
     setResults([])
     setSearched(false)
     setCity('')
     setState('')
+    setScores({})
+    setGhlIds({})
+    setAddedSet(new Set())
   }, [])
 
-  const hotCount = results.filter(l => l.scoreLabel === 'hot').length
-  const warmCount = results.filter(l => l.scoreLabel === 'warm').length
-  const coldCount = results.filter(l => l.scoreLabel === 'cold').length
-  const addedCount = results.filter(l => l.added).length
-  const hotNotAdded = hotCount - results.filter(l => l.scoreLabel === 'hot' && l.added).length
+  const hotCount = Object.values(scores).filter(s => s.label === 'hot').length
+  const warmCount = Object.values(scores).filter(s => s.label === 'warm').length
+  const coldCount = Object.values(scores).filter(s => s.label === 'cold').length
+  const addedCount = Object.keys(ghlIds).length
+  const hotNotAdded = Object.entries(scores).filter(([i, s]) => s.label === 'hot' && !ghlIds[parseInt(i)]).length
 
   return (
     <>
-      {/* Header */}
       <header className="header">
         <div className="header-logo">
           <div className="logo-badge">🤖</div>
@@ -180,7 +126,6 @@ export default function Home() {
       </header>
 
       <main className="container">
-        {/* Search card */}
         <div className="search-card">
           <div className="search-title">Find your next clients</div>
           <div className="search-sub">Search any industry, any city — scored and ready for GHL</div>
@@ -235,7 +180,6 @@ export default function Home() {
           </div>
         </div>
 
-        {/* Stats bar */}
         {searched && (
           <div className="stats-bar">
             <div className="stat-card">
@@ -261,17 +205,12 @@ export default function Home() {
           </div>
         )}
 
-        {/* Results table */}
         {searched && (
           <div className="results-card">
             <div className="results-header">
               <div className="results-title">Leads{results.length > 0 ? ` — ${results.length} found` : ''}</div>
               {hotNotAdded > 0 && (
-                <button
-                  className="add-all-btn"
-                  onClick={handleAddAllHot}
-                  disabled={addingAll}
-                >
+                <button className="add-all-btn" onClick={handleAddAllHot} disabled={addingAll}>
                   {addingAll ? 'Adding...' : `Add ${hotNotAdded} hot to GHL`}
                 </button>
               )}
@@ -290,9 +229,7 @@ export default function Home() {
               <tbody>
                 {loading ? (
                   <tr className="loading-row">
-                    <td colSpan={5}>
-                      🔍 Searching for {INDUSTRIES.find(i => i.value === industry)?.label.toLowerCase()} in {city}, {state}...
-                    </td>
+                    <td colSpan={5}>🔍 Searching...</td>
                   </tr>
                 ) : results.length === 0 ? (
                   <tr>
@@ -304,45 +241,38 @@ export default function Home() {
                     </td>
                   </tr>
                 ) : (
-                  results.map((lead, idx) => (
-                    <tr key={idx}>
-                      <td className="td-name">
-                        {lead.name}
-                        {lead.address && (
-                          <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 2 }}>{lead.address}</div>
-                        )}
-                      </td>
-                      <td className="td-site">
-                        {lead.website ? (
-                          <a href={lead.website} target="_blank" rel="noopener noreferrer">
-                            {new URL(lead.website).hostname.replace('www.', '')}
-                          </a>
-                        ) : (
-                          <span className="no-site">No website</span>
-                        )}
-                      </td>
-                      <td style={{ fontSize: 13, color: lead.phone ? 'var(--text)' : 'var(--muted)', fontStyle: lead.phone ? 'normal' : 'italic' }}>
-                        {lead.phone || '—'}
-                      </td>
-                      <td>
-                        <span className={`score-badge ${lead.scoreLabel}`}>
-                          {lead.scoreLabel === 'hot' && '🔥'}
-                          {lead.scoreLabel === 'warm' && '🌡️'}
-                          {lead.scoreLabel === 'cold' && '❄️'}
-                          {lead.score}
-                        </span>
-                      </td>
-                      <td style={{ textAlign: 'right' }}>
-                        <button
-                          className={`add-btn${lead.added ? ' added' : ''}`}
-                          onClick={() => handleAdd(idx)}
-                          disabled={lead.added || (lead as any).adding}
-                        >
-                          {(lead as any).adding ? '...' : lead.added ? '✓ Added' : 'Add to GHL'}
-                        </button>
-                      </td>
-                    </tr>
-                  ))
+                  results.map((lead, idx) => {
+                    const sc = scores[idx] || { score: 0, label: 'cold' }
+                    const isAdded = addedSet.has(idx) || !!ghlIds[idx]
+                    return (
+                      <tr key={idx}>
+                        <td className="td-name">
+                          {lead.name}
+                          {lead.address && <div style={{ fontSize: 11, color: 'var(--muted)', marginTop: 2 }}>{lead.address}</div>}
+                        </td>
+                        <td className="td-site">
+                          {lead.website ? (
+                            <a href={lead.website} target="_blank" rel="noopener noreferrer">
+                              {(() => { try { return new URL(lead.website).hostname.replace('www.', '') } catch { return lead.website } })()}
+                            </a>
+                          ) : <span className="no-site">No website</span>}
+                        </td>
+                        <td style={{ fontSize: 13, color: lead.phone ? 'var(--text)' : 'var(--muted)', fontStyle: lead.phone ? 'normal' : 'italic' }}>
+                          {lead.phone ? `(${lead.phone.slice(0,3)}) ${lead.phone.slice(3,6)}-${lead.phone.slice(6)}` : '—'}
+                        </td>
+                        <td>
+                          <span className={`score-badge ${sc.label}`}>
+                            {sc.label === 'hot' ? '🔥' : sc.label === 'warm' ? '🌡️' : '❄️'}{sc.score}
+                          </span>
+                        </td>
+                        <td style={{ textAlign: 'right' }}>
+                          <button className={`add-btn${isAdded ? ' added' : ''}`} onClick={() => handleAdd(idx)} disabled={isAdded}>
+                            {isAdded ? '✓ Added' : 'Add to GHL'}
+                          </button>
+                        </td>
+                      </tr>
+                    )
+                  })
                 )}
               </tbody>
             </table>
@@ -351,7 +281,7 @@ export default function Home() {
       </main>
 
       <footer className="footer">
-        KAI Lead Engine — Built by Kinvero · Powered by Brave Search + GHL API
+        KAI Lead Engine — Built by Kinvero · Powered by SerpApi + GHL API
       </footer>
     </>
   )
